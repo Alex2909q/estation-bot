@@ -37,8 +37,13 @@ TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Kyiv"))
 QUEUE = (os.getenv("SVITLO_QUEUE") or "2.2").strip()     # черга власника
 QUEUES = [f"{a}.{b}" for a in range(1, 7) for b in (1, 2)]
 RUN_SECONDS = int(os.getenv("RUN_SECONDS") or 5 * 3600 + 45 * 60)
-OFFICIAL_API = "https://api.github.com/repos/Baskerville42/outage-data-ua/contents/data/kyiv-region.json?ref=main"
-OFFICIAL_RAW = "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json"
+# Дзеркала сайту ДТЕК КРЕМ у форматі outage-data-ua. Беремо найсвіжіше з тих, що відповіли.
+OFFICIAL_SOURCES = [
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json",
+    "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/data/kyiv-region.json",
+    "https://raw.githubusercontent.com/Greco-cyber/svitlo-data/main/data/kyiv-region.json",
+]
+STALE_ALERT = 3 * 3600      # попередити власника, якщо графік із сайту ДТЕК не оновлювався 3 год
 OFFICIAL_NAME = "Сайт ДТЕК Київські регіональні електромережі"
 OFFICIAL_LINK = "https://www.dtek-krem.com.ua/ua/shutdowns"
 DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
@@ -160,6 +165,7 @@ class App:
         self.me_id = None
         self.seen: set[str] = set()
         self.plug = None
+        self.official_seen = 0.0
         self.plug_ev = None
         self.plug_errors = 0
         self.plug_err_notified = False
@@ -324,22 +330,33 @@ class App:
     # ---------- офіційне джерело ----------
 
     def _fetch_official(self) -> dict | None:
-        tok = env("GITHUB_TOKEN")
-        attempts = [(OFFICIAL_API, {"Accept": "application/vnd.github.raw", **({"Authorization": f"Bearer {tok}"} if tok else {})}),
-                    (OFFICIAL_RAW, {})]
-        for url, hdr in attempts:
+        best, best_t = None, -1.0
+        for url in OFFICIAL_SOURCES:
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "svitlo-bot", **hdr})
+                req = urllib.request.Request(url, headers={"User-Agent": "svitlo-bot", "Cache-Control": "no-cache"})
                 with urllib.request.urlopen(req, timeout=30) as r:
-                    return json.loads(r.read())
+                    data = json.loads(r.read())
+                _, upd = parse.parse_official(data, TZ, QUEUE)
+                last = str(data.get("lastUpdated") or "")
+                t = upd.timestamp() if upd else 0.0
+                if last:
+                    try:
+                        t = max(t, datetime.fromisoformat(last.replace("Z", "+00:00")).timestamp())
+                    except ValueError:
+                        pass
+                if t > best_t:
+                    best, best_t = data, t
             except Exception as e:
-                log.info("Офіційні дані (%s): %s", url.split("/")[2], e)
-        return None
+                log.info("Офіційні дані (%s): %s", url.split("/")[3], e)
+        if best is not None:
+            self.official_seen = best_t
+        return best
 
     async def official_loop(self):
         while True:
             data = await asyncio.to_thread(self._fetch_official)
             self.diag("official", "ok" if data else "помилка завантаження")
+            await self.check_official_fresh()
             if data:
                 changed: dict[str, set[str]] = {}
                 async with self.lock:
@@ -360,6 +377,20 @@ class App:
                         await self.after_change(changed)
                 await self.check_attention(data.get("attention"))
             await asyncio.sleep(60)
+
+    async def check_official_fresh(self):
+        """Якщо жодне джерело не оновлювалося довго — один раз попередити власника."""
+        age = time.time() - (self.official_seen or 0)
+        stale = self.official_seen == 0 and time.time() - self.started > 1800 or self.official_seen and age > STALE_ALERT
+        if stale and not self.st.get("stale_alerted") and self.owner:
+            self.st["stale_alerted"] = True
+            await self.bot.send(self.owner, "⚠️ Графік із сайту ДТЕК не оновлюється вже понад 3 години: "
+                                            "джерела даних не відповідають. Графіки з Telegram-чатів (якщо підключені) "
+                                            "працюють далі. Скажіть Claude, щоб перевірив джерела.")
+        elif not stale and self.st.get("stale_alerted"):
+            self.st["stale_alerted"] = False
+            if self.owner:
+                await self.bot.send(self.owner, "✅ Графік із сайту ДТЕК знову оновлюється.", silent=True)
 
     async def check_attention(self, att):
         """Віконце «Шановні клієнти!» на сайті ДТЕК (екстрені відключення тощо)."""
