@@ -74,6 +74,14 @@ def day_label(iso: str) -> str:
     return f"{rel}, {base}" if rel else base.capitalize()
 
 
+def uqueues(u: dict) -> list[str]:
+    """Черги користувача (можна кілька)."""
+    qs = u.get("queues")
+    if qs is None:
+        qs = [u["queue"]] if u.get("queue") else []
+    return [q for q in qs if q in QUEUES]
+
+
 def ago(seconds: float) -> str:
     m = int(seconds // 60)
     h, m = divmod(m, 60)
@@ -158,6 +166,14 @@ class App:
         if st["owner"] and st.get("welcomed") and str(st["owner"]) not in st["users"]:
             st["users"][str(st["owner"])] = {"queue": QUEUE, "pin_id": st.get("pin_id"),
                                              "pin_text": st.get("pin_text", ""), "announced": st.get("announced", {})}
+        for u in st["users"].values():
+            if "queues" not in u:
+                u["queues"] = uqueues(u)
+                ann = u.get("announced") or {}
+                if any(k[:2] == "20" for k in ann) and u["queues"]:
+                    u["announced"] = {u["queues"][0]: ann}
+            u.pop("queue", None)
+            u.setdefault("announced", {})
         self.st = st
         self.started = time.time()
         self.deadline = self.started + RUN_SECONDS
@@ -197,7 +213,7 @@ class App:
         return True
 
     def users_with(self, q: str):
-        return [(uid, u) for uid, u in list(self.st["users"].items()) if u.get("queue") == q]
+        return [(uid, u) for uid, u in list(self.st["users"].items()) if q in uqueues(u)]
 
     async def after_change(self, changes: dict[str, set[str]]):
         today = now().date().isoformat()
@@ -207,7 +223,7 @@ class App:
                     rec = self.st["best"].get(q, {}).get(iso)
                     if iso < today or not rec:
                         continue
-                    ann = u.setdefault("announced", {})
+                    ann = u.setdefault("announced", {}).setdefault(q, {})
                     prev = ann.get(iso)
                     if prev == rec["iv"]:
                         continue                  # той самий графік — не пишемо
@@ -264,34 +280,48 @@ class App:
         since = datetime.fromtimestamp(p["since"], TZ).strftime("%H:%M") if p["since"] else "?"
         return f"🔌 Вдома: {'🟢 світло є' if p['online'] else '🔴 світла немає'} (з {since})"
 
+    def day_block(self, q: str, iso: str, uid) -> list[str]:
+        rec = self.st["best"].get(q, {}).get(iso)
+        out = [f"<b>{day_label(iso)}</b>"]
+        if rec:
+            out.append(parse.fmt_intervals(rec["iv"]))
+            if rec["iv"]:
+                out.append(f"Без світла: {parse.total_off(rec['iv'])}")
+            out.append(f"<i>{self.src_line(rec, uid)}</i>")
+        else:
+            out.append("Графіка ще немає")
+        return out
+
     def schedule_text(self, uid) -> str:
         n = now()
         u = self.st["users"].get(str(uid)) or {}
-        q = u.get("queue") or QUEUE
-        out = [f"📅 <b>Черга {q} · Київщина</b>", ""]
-        for i in (0, 1):
-            iso = (n.date() + timedelta(days=i)).isoformat()
-            rec = self.st["best"].get(q, {}).get(iso)
-            out.append(f"<b>{day_label(iso)}</b>")
-            if rec:
-                out.append(parse.fmt_intervals(rec["iv"]))
-                if rec["iv"]:
-                    out.append(f"Без світла: {parse.total_off(rec['iv'])}")
-                out.append(f"<i>{self.src_line(rec, uid)}</i>")
-            else:
-                out.append("Графіка ще немає")
-            out.append("")
+        qs = uqueues(u) or [QUEUE]
+        days = [(n.date() + timedelta(days=i)).isoformat() for i in (0, 1)]
+        if len(qs) == 1:
+            out = [f"📅 <b>Черга {qs[0]} · Київщина</b>", ""]
+        else:
+            out = [f"📅 <b>Київщина · черги {', '.join(qs)}</b>", ""]
+        for q in qs:
+            if len(qs) > 1:
+                out.append(f"━━ <b>Черга {q}</b> ━━")
+            for iso in days:
+                out += self.day_block(q, iso, uid)
+                out.append("")
+            if len(qs) > 1:
+                out.append(self.now_line(q))
+                out.append("")
         if self.st.get("emergency"):
             out.append("🚨 <b>ДТЕК: діють екстрені відключення, графіки не діють</b>")
         owner = self.is_owner_id(uid)
         addr = self.st.get("addr_outage")
         if addr and owner:
             out.append(f"⚠️ {esc(addr)}")
-        out.append(self.now_line(q))
+        if len(qs) == 1:
+            out.append(self.now_line(qs[0]))
         pl = self.plug_line() if owner else None
         if pl:
             out.append(pl)
-        out.append(f"\n<i>Оновлено {n:%H:%M} · змінити чергу: /cherga</i>")
+        out.append(f"\n<i>Оновлено {n:%H:%M} · змінити черги: /cherga</i>")
         return "\n".join(out)
 
     async def send_user(self, uid, text: str, buttons=None, silent=False) -> dict:
@@ -307,7 +337,7 @@ class App:
                 await self.refresh_pin(u)
             return
         u = self.st["users"].get(str(uid))
-        if not u or not u.get("queue"):
+        if not u or not uqueues(u):
             return
         text = self.schedule_text(uid)
         strip = lambda t: re.sub(r"Оновлено \d\d:\d\d", "", t or "")
@@ -767,29 +797,55 @@ class App:
                 except Exception:
                     log.exception("Обробка команди")
 
-    def queue_buttons(self):
+    def queue_buttons(self, uid=None):
+        mine = set(uqueues(self.st["users"].get(str(uid)) or {})) if uid is not None else set()
         rows = []
         for a in range(1, 7):
-            rows.append([{"text": f"{a}.{b}", "callback_data": f"q:{a}.{b}"} for b in (1, 2)])
+            rows.append([{"text": ("✅ " if f"{a}.{b}" in mine else "") + f"{a}.{b}",
+                          "callback_data": f"q:{a}.{b}"} for b in (1, 2)])
         return rows
 
-    async def set_queue(self, uid, q: str):
-        u = self.st["users"].setdefault(str(uid), {})
-        u["queue"] = q
-        u["announced"] = {iso: r["iv"] for iso, r in self.st["best"].get(q, {}).items()}
-        await self.send_user(uid, f"✅ Ваша черга: <b>{q}</b>. Закріпив актуальний графік — він оновлюється сам, "
-                                  "а коли графік зміниться, я напишу окремо.", silent=True)
-        await self.refresh_pin(uid, force_new=True)
+    async def set_queue(self, uid, q: str, toggle: bool = False) -> str:
+        """Додає чергу (або прибирає, якщо toggle і вона вже є). → короткий опис дії."""
+        u = self.st["users"].setdefault(str(uid), {"announced": {}})
+        qs = uqueues(u)
+        first = not qs
+        if q in qs and toggle:
+            if len(qs) == 1:
+                return f"{q} — ваша єдина черга. Щоб відписатися: /stop"
+            qs.remove(q)
+            u["queues"] = qs
+            u.get("announced", {}).pop(q, None)
+            await self.refresh_pin(uid)
+            return f"Прибрав чергу {q}"
+        if q not in qs:
+            qs.append(q)
+            u["queues"] = qs
+            u.setdefault("announced", {})[q] = {iso: r["iv"] for iso, r in self.st["best"].get(q, {}).items()}
+        if first:
+            await self.send_user(uid, f"✅ Ваша черга: <b>{q}</b>. Закріпив актуальний графік — він оновлюється сам, "
+                                      "а коли графік зміниться, я напишу окремо.\n"
+                                      "Стежити ще за однією чергою: /cherga", silent=True)
+            await self.refresh_pin(uid, force_new=True)
+        else:
+            await self.refresh_pin(uid)
+        return f"Додав чергу {q}. Тепер: {', '.join(qs)}"
 
     async def handle_update(self, upd: dict):
         if "callback_query" in upd:
             cq = upd["callback_query"]
             uid = cq["from"]["id"]
-            await self.bot.call("answerCallbackQuery", {"callback_query_id": cq["id"]})
             data = cq.get("data", "")
             if data.startswith("q:") and data[2:] in QUEUES:
-                await self.set_queue(uid, data[2:])
+                note = await self.set_queue(uid, data[2:], toggle=True)
+                await self.bot.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": note})
+                m = cq.get("message") or {}
+                if m.get("message_id"):
+                    await self.bot.call("editMessageReplyMarkup", {
+                        "chat_id": uid, "message_id": m["message_id"],
+                        "reply_markup": {"inline_keyboard": self.queue_buttons(uid)}})
                 return
+            await self.bot.call("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if not self.is_owner_id(uid):
                 return
             if data.startswith("src:"):
@@ -814,9 +870,11 @@ class App:
         cmd = cmd.split("@")[0].lower()
         q_typed = text.replace(",", ".").strip()
         if q_typed in QUEUES:
-            await self.set_queue(uid, q_typed)
+            note = await self.set_queue(uid, q_typed)
+            if u and len(uqueues(u)) > 1:
+                await self.send_user(uid, note, silent=True)
             return
-        if cmd == "/start" or not u or not u.get("queue"):
+        if cmd == "/start" or not u or not uqueues(u):
             self.st["welcomed"] = True
             await self.send_user(uid,
                 "👋 Я показую <b>найсвіжіший графік відключень світла на Київщині</b> для вашої черги.\n\n"
@@ -824,15 +882,16 @@ class App:
                 "де його публікують раніше. Перемагає той, що опублікований найпізніше. "
                 "Закріплене повідомлення завжди показує актуальний графік, а коли він зміниться, я напишу окремо. "
                 "Однаковий графік повторно не надсилаю.\n\n"
-                "<b>Оберіть вашу чергу (підчергу):</b>\n"
+                "<b>Оберіть вашу чергу (підчергу)</b> — можна кілька, повторне натискання прибирає:\n"
                 "<i>Її можна дізнатися на dtek-krem.com.ua/ua/shutdowns за вашою адресою.</i>",
-                buttons=self.queue_buttons())
+                buttons=self.queue_buttons(uid))
             return
         if cmd in ("/grafik", "/графік", "графік"):
             await self.send_user(uid, self.schedule_text(uid))
             await self.refresh_pin(uid)
         elif cmd == "/cherga":
-            await self.send_user(uid, "Оберіть чергу:", buttons=self.queue_buttons())
+            await self.send_user(uid, "Ваші черги позначено ✅. Натисніть, щоб додати чи прибрати:",
+                                 buttons=self.queue_buttons(uid))
         elif cmd == "/stop":
             self.st["users"].pop(str(uid), None)
             await self.bot.call("unpinAllChatMessages", {"chat_id": uid})
@@ -923,9 +982,9 @@ class App:
                     for iso in [d for d in q if d < cutoff]:
                         del q[iso]
             for u in self.st["users"].values():
-                ann = u.get("announced", {})
-                for iso in [d for d in ann if d < cutoff]:
-                    del ann[iso]
+                for ann in u.get("announced", {}).values():
+                    for iso in [d for d in ann if d < cutoff]:
+                        del ann[iso]
             if len(self.seen) > 20000:
                 self.seen.clear()
             await self.refresh_pin()
@@ -967,7 +1026,7 @@ class App:
         log.info("Бот @%s запущено, черга %s", me["result"]["username"], QUEUE)
         await self.bot.call("setMyCommands", {"commands": [
             {"command": "grafik", "description": "Графік на сьогодні й завтра"},
-            {"command": "cherga", "description": "Змінити чергу"},
+            {"command": "cherga", "description": "Мої черги: додати чи прибрати"},
             {"command": "stop", "description": "Відписатися"}]})
         if self.owner:
             await self.bot.call("setMyCommands", {"scope": {"type": "chat", "chat_id": int(self.owner)}, "commands": [
@@ -975,7 +1034,7 @@ class App:
                 {"command": "svitlo", "description": "Чи є світло вдома (розетка)"},
                 {"command": "status", "description": "Стан бота і підключень"},
                 {"command": "dzherela", "description": "Звідки беру графіки"},
-                {"command": "cherga", "description": "Змінити чергу"},
+                {"command": "cherga", "description": "Мої черги: додати чи прибрати"},
                 {"command": "rozetka", "description": "Підключити розетку Smart Life: /rozetka КОД"},
                 {"command": "test", "description": "Приклади сповіщень"}]})
         await self.bot.call("setMyShortDescription", {"short_description":
@@ -985,6 +1044,16 @@ class App:
             "де графіки з'являються раніше. Закріплене повідомлення оновлюється саме, при зміні графіка — сповіщення. "
             "Натисніть «Почати» й оберіть чергу."})
         await self.start_account()
+        omark = BASE / "owner_queues_once.txt"
+        if omark.exists() and self.owner and str(self.owner) in self.st["users"]:
+            want = omark.read_text().strip()
+            if want and want != self.st.get("owner_queues_done"):
+                self.st["owner_queues_done"] = want
+                for q in [x.strip() for x in want.split(",") if x.strip() in QUEUES]:
+                    await self.set_queue(self.owner, q)
+                await self.bot.send(self.owner, "➕ Додав черги до вашого графіка: "
+                                    + ", ".join(uqueues(self.st["users"][str(self.owner)]))
+                                    + ". Змінити: /cherga", silent=True)
         marker = BASE / "test_once.txt"
         if marker.exists() and self.owner and self.st["welcomed"]:
             tid = marker.read_text().strip()
