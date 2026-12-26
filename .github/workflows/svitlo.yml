@@ -41,6 +41,9 @@ jobs:
 
       - run: pip install -q -r svitlo/requirements.txt
 
+      - name: Library for the clock picture
+        run: ldconfig -p | grep -q libcairo.so.2 || (sudo apt-get update -q && sudo apt-get install -yq libcairo2) || true
+
       - name: Run bot
         run: python svitlo/run.py
 

@@ -14,6 +14,13 @@ class FakeBot:
         return self.edit if m == "editMessageText" else {"ok": True, "result": {"message_id": 1}}
     async def send(self, c, t, buttons=None, silent=False):
         self.sent.append(t); return {"ok": True, "result": {"message_id": 1}}
+    photo_ok = True
+    async def send_photo(self, c, png, caption):
+        assert png[:4] == b"\x89PNG" and len(caption) < 4096
+        if not self.photo_ok: return {"ok": False, "description": "Bad Request"}
+        self.photos = getattr(self, "photos", 0) + 1
+        if caption: self.sent.append(caption)
+        return {"ok": True, "result": {"message_id": 1}}
 
 
 def feed(upd, off):
@@ -75,6 +82,20 @@ class T(unittest.TestCase):
             self.app.st["best"] = {"2.2": {iso: {"iv": [[60, 180], [900, 960]], "pub": 1, "src": "x", "link": None}}}
             asyncio.run(self.app.after_change({"2.2": {iso}}))
             self.assertEqual(self.app.bot.sent, [])
+
+    def test_picture_with_text_and_fallback(self):
+        d = feed(self.now, {"2.1": {15}, "2.2": {15, 16}})
+        got = self.tick(d)
+        self.assertEqual((len(got), self.app.bot.photos), (1, 1))   # одне фото з підписом
+        self.app.bot.photo_ok = False
+        self.app.bot.sent.clear()
+        asyncio.run(self.app.send_current("1"))
+        self.assertEqual(len(self.app.bot.sent), 1)                 # фото не пішло — є текст
+        self.app.bot.photo_ok = True
+        self.app.st["users"]["1"]["queues"] = list(run.QUEUES)      # довгий текст — окремо від фото
+        self.app.bot.sent.clear()
+        asyncio.run(self.app.send_current("1"))
+        self.assertEqual((len(self.app.bot.sent), self.app.bot.photos), (1, 2))
 
     def test_pin_network_error_no_new_message(self):
         self.app.bot.edit = {"ok": False, "description": "network"}

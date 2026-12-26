@@ -140,8 +140,16 @@ class Bot:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="qr.png"\r\n'
                      f'Content-Type: image/png\r\n\r\n'.encode() + png + b"\r\n")
         parts.append(f"--{boundary}--\r\n".encode())
-        return await asyncio.to_thread(self._req, "sendPhoto", b"".join(parts),
-                                       f"multipart/form-data; boundary={boundary}", 60)
+        for attempt in range(2):
+            try:
+                res = await asyncio.to_thread(self._req, "sendPhoto", b"".join(parts),
+                                              f"multipart/form-data; boundary={boundary}", 60)
+            except Exception as e:
+                log.warning("Bot API sendPhoto: %s", e)
+                return {"ok": False, "description": "network"}
+            if res.get("error_code") != 429 or attempt:
+                return res
+            await asyncio.sleep(int(res.get("parameters", {}).get("retry_after", 5)) + 1)
 
 
 # ---------------- Основна логіка ----------------
@@ -228,7 +236,7 @@ class App:
             mine = [q for q in uqueues(u) if q in changes]
             if not mine:
                 continue
-            blocks, fresh = [], True
+            blocks, items, fresh = [], [], True
             for q in mine:
                 for iso in sorted(changes[q]):
                     rec = self.st["best"].get(q, {}).get(iso)
@@ -251,9 +259,10 @@ class App:
                         lines.append("<i>Було: без відключень</i>")
                     lines.append(self.src_line(rec, uid))
                     blocks.append("\n".join(lines))
+                    items.append((q, iso, rec["iv"]))
             if blocks:
-                await self.send_user(uid, f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
-                                     + "\n\n".join(blocks))
+                await self.send_schedule(uid, f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
+                                         + "\n\n".join(blocks), items)
             await self.refresh_pin(uid)
 
     def is_owner_id(self, uid) -> bool:
@@ -346,6 +355,30 @@ class App:
         if not res.get("ok") and ("blocked" in desc or "deactivated" in desc or "chat not found" in desc):
             self.st["users"].pop(str(uid), None)        # користувач заблокував бота
         return res
+
+    async def send_schedule(self, uid, text: str, items: list[tuple[str, str, list]]) -> dict:
+        """Графік із картинкою-годинником. Якщо картинка не вдалася — звичайним текстом."""
+        if items:
+            try:
+                import clock
+                png = await asyncio.to_thread(clock.render, items[:8])
+                short = len(html.unescape(re.sub(r"<[^>]+>", "", text))) <= 1000      # ліміт підпису — 1024
+                res = await self.bot.send_photo(uid, png, text if short else "")
+                self.diag("photo", "ok" if res.get("ok") else f"помилка: {res.get('description')}")
+                if res.get("ok") and short:
+                    return res
+            except Exception as e:
+                log.exception("Картинка графіка")
+                self.diag("photo", f"помилка: {type(e).__name__}: {e}")
+        return await self.send_user(uid, text)
+
+    async def send_current(self, uid) -> dict:
+        """Поточний графік на сьогодні й завтра з картинкою."""
+        today = now().date()
+        days = [(today + timedelta(days=i)).isoformat() for i in (0, 1)]
+        qs = uqueues(self.st["users"].get(str(uid)) or {}) or [QUEUE]
+        items = [(q, iso, r["iv"]) for iso in days for q in qs if (r := self.st["best"].get(q, {}).get(iso))]
+        return await self.send_schedule(uid, self.schedule_text(uid), items)
 
     async def refresh_pin(self, uid=None, force_new: bool = False):
         if uid is None:
@@ -914,7 +947,7 @@ class App:
                 buttons=self.queue_buttons(uid))
             return
         if cmd in ("/grafik", "/графік", "графік"):
-            await self.send_user(uid, self.schedule_text(uid))
+            await self.send_current(uid)
             await self.refresh_pin(uid)
         elif cmd == "/cherga":
             await self.send_user(uid, "Ваші черги позначено ✅. Натисніть, щоб додати чи прибрати:",
@@ -1071,6 +1104,12 @@ class App:
             "де графіки з'являються раніше. Закріплене повідомлення оновлюється саме, при зміні графіка — сповіщення. "
             "Натисніть «Почати» й оберіть чергу."})
         await self.start_account()
+        smark = BASE / "send_once.txt"                    # разове надсилання поточного графіка власнику
+        if smark.exists() and self.owner and str(self.owner) in self.st["users"]:
+            sid = smark.read_text().strip()
+            if sid and sid != self.st.get("send_done"):
+                self.st["send_done"] = sid
+                await self.send_current(self.owner)
         omark = BASE / "owner_queues_once.txt"
         if omark.exists() and self.owner and str(self.owner) in self.st["users"]:
             want = omark.read_text().strip()
