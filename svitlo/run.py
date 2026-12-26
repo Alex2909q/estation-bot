@@ -43,7 +43,8 @@ OFFICIAL_SOURCES = [
     "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/data/kyiv-region.json",
     "https://raw.githubusercontent.com/Greco-cyber/svitlo-data/main/data/kyiv-region.json",
 ]
-STALE_ALERT = 3 * 3600      # попередити власника, якщо графік із сайту ДТЕК не оновлювався 3 год
+FETCH_ALERT = 3 * 3600      # попередити власника, якщо жодне джерело не відповідає 3 год
+FROZEN_ALERT = 36 * 3600    # ...або якщо дані не оновлювалися 36 год (кілька годин без змін — це нормально)
 OFFICIAL_NAME = "Сайт ДТЕК Київські регіональні електромережі"
 OFFICIAL_LINK = "https://www.dtek-krem.com.ua/ua/shutdowns"
 DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
@@ -181,7 +182,7 @@ class App:
         self.me_id = None
         self.seen: set[str] = set()
         self.plug = None
-        self.official_seen = 0.0
+        self.fetch_ok_at = self.started
         self.plug_ev = None
         self.plug_errors = 0
         self.plug_err_notified = False
@@ -216,10 +217,20 @@ class App:
         return [(uid, u) for uid, u in list(self.st["users"].items()) if q in uqueues(u)]
 
     async def after_change(self, changes: dict[str, set[str]]):
-        today = now().date().isoformat()
-        for q, dates in changes.items():
-            for uid, u in self.users_with(q):
-                for iso in sorted(dates):
+        """Одне повідомлення на оновлення (всі черги й дні разом) і лише якщо змінилося щось попереду."""
+        n = now()
+        today, mins = n.date().isoformat(), n.hour * 60 + n.minute
+
+        def ahead(iso, iv):
+            return [[max(a, mins), b] for a, b in iv if b > mins] if iso == today else iv
+
+        for uid, u in list(self.st["users"].items()):
+            mine = [q for q in uqueues(u) if q in changes]
+            if not mine:
+                continue
+            blocks, fresh = [], True
+            for q in mine:
+                for iso in sorted(changes[q]):
                     rec = self.st["best"].get(q, {}).get(iso)
                     if iso < today or not rec:
                         continue
@@ -228,8 +239,10 @@ class App:
                     if prev == rec["iv"]:
                         continue                  # той самий графік — не пишемо
                     ann[iso] = rec["iv"]
-                    lines = [f"⚡ <b>{'Новий' if prev is None else 'Змінено'} графік · черга {q}</b>",
-                             f"<b>{day_label(iso)}</b>", parse.fmt_intervals(rec["iv"])]
+                    if prev is not None and ahead(iso, prev) == ahead(iso, rec["iv"]):
+                        continue                  # змінилися лише години, що вже минули
+                    fresh = fresh and prev is None
+                    lines = [f"<b>Черга {q} · {day_label(iso)}</b>", parse.fmt_intervals(rec["iv"])]
                     if rec["iv"]:
                         lines.append(f"Без світла: {parse.total_off(rec['iv'])}")
                     if prev:
@@ -237,8 +250,11 @@ class App:
                     elif prev == [] and rec["iv"]:
                         lines.append("<i>Було: без відключень</i>")
                     lines.append(self.src_line(rec, uid))
-                    await self.send_user(uid, "\n".join(lines))
-                await self.refresh_pin(uid)
+                    blocks.append("\n".join(lines))
+            if blocks:
+                await self.send_user(uid, f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
+                                     + "\n\n".join(blocks))
+            await self.refresh_pin(uid)
 
     def is_owner_id(self, uid) -> bool:
         return bool(self.owner) and str(uid) == str(self.owner)
@@ -347,9 +363,12 @@ class App:
             res = await self.bot.call("editMessageText", {
                 "chat_id": uid, "message_id": u["pin_id"], "text": text, "parse_mode": "HTML",
                 "link_preview_options": {"is_disabled": True}})
-            if res.get("ok") or "not modified" in str(res.get("description", "")):
+            desc = str(res.get("description", "")).lower()
+            if res.get("ok") or "not modified" in desc:
                 u["pin_text"] = text
                 return
+            if "not found" not in desc and "can't be edited" not in desc:
+                return                            # тимчасова помилка — спробуємо за хвилину, без нового повідомлення
         res = await self.send_user(uid, text, silent=True)
         if res.get("ok"):
             mid = res["result"]["message_id"]
@@ -360,32 +379,40 @@ class App:
     # ---------- офіційне джерело ----------
 
     def _fetch_official(self) -> dict | None:
-        best, best_t = None, -1.0
+        """Найновіші дані з усіх дзеркал. Старіші за вже прийняті відкидаємо: інакше, коли свіже дзеркало
+        тимчасово не відповідає, графік «стрибає» на стару версію й назад, і кожен стрибок — зайве сповіщення."""
+        best, best_key, answered = None, None, False
         for url in OFFICIAL_SOURCES:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "svitlo-bot", "Cache-Control": "no-cache"})
                 with urllib.request.urlopen(req, timeout=30) as r:
                     data = json.loads(r.read())
                 _, upd = parse.parse_official(data, TZ, QUEUE)
-                last = str(data.get("lastUpdated") or "")
-                t = upd.timestamp() if upd else 0.0
-                if last:
-                    try:
-                        t = max(t, datetime.fromisoformat(last.replace("Z", "+00:00")).timestamp())
-                    except ValueError:
-                        pass
-                if t > best_t:
-                    best, best_t = data, t
+                last = 0.0
+                if data.get("lastUpdated"):
+                    last = datetime.fromisoformat(str(data["lastUpdated"]).replace("Z", "+00:00")).timestamp()
+                key = [upd.timestamp() if upd else 0.0, last]      # спершу час на сайті ДТЕК, потім час зняття
+                if max(key) > time.time() + 900:
+                    raise ValueError("час із майбутнього")
+                answered = True
+                if best_key is None or key > best_key:
+                    best, best_key = data, key
             except Exception as e:
                 log.info("Офіційні дані (%s): %s", url.split("/")[3], e)
-        if best is not None:
-            self.official_seen = best_t
+        if answered:
+            self.fetch_ok_at = time.time()
+        if best is None:
+            return None
+        if best_key < (self.st.get("official_key") or [0.0, 0.0]):
+            return None                                            # старіша версія, ніж уже маємо
+        self.st["official_key"] = best_key
         return best
 
     async def official_loop(self):
         while True:
             data = await asyncio.to_thread(self._fetch_official)
-            self.diag("official", "ok" if data else "помилка завантаження")
+            ok = time.time() - self.fetch_ok_at < 120
+            self.diag("official", "ok" if data else "лише старіші дані — пропущено" if ok else "помилка завантаження")
             await self.check_official_fresh()
             if data:
                 changed: dict[str, set[str]] = {}
@@ -410,12 +437,12 @@ class App:
 
     async def check_official_fresh(self):
         """Якщо жодне джерело не оновлювалося довго — один раз попередити власника."""
-        age = time.time() - (self.official_seen or 0)
-        stale = self.official_seen == 0 and time.time() - self.started > 1800 or self.official_seen and age > STALE_ALERT
+        seen = max(self.st.get("official_key") or [0.0])
+        stale = time.time() - self.fetch_ok_at > FETCH_ALERT or bool(seen and time.time() - seen > FROZEN_ALERT)
         if stale and not self.st.get("stale_alerted") and self.owner:
             self.st["stale_alerted"] = True
-            await self.bot.send(self.owner, "⚠️ Графік із сайту ДТЕК не оновлюється вже понад 3 години: "
-                                            "джерела даних не відповідають. Графіки з Telegram-чатів (якщо підключені) "
+            await self.bot.send(self.owner, "⚠️ Графік із сайту ДТЕК давно не оновлюється: "
+                                            "джерела даних не відповідають або зупинилися. Графіки з Telegram-чатів (якщо підключені) "
                                             "працюють далі. Скажіть Claude, щоб перевірив джерела.")
         elif not stale and self.st.get("stale_alerted"):
             self.st["stale_alerted"] = False
