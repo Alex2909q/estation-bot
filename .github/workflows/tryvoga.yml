@@ -1,0 +1,59 @@
+name: Tryvoga
+
+# Бот тривог Київської області працює так само, як «Світло 2.2»: кожен запуск живе ~5 год 45 хв,
+# наступний стає в чергу через 2 хв після старту й підхоплює роботу, щойно попередній завершився.
+# Якщо зупиниться: Actions → Tryvoga → Run workflow.
+on:
+  push:
+    branches: [main]
+    paths: ["tryvoga/**", ".github/workflows/tryvoga.yml"]
+  workflow_dispatch:
+  schedule:
+    - cron: "12,42 * * * *"     # запасний запуск, якщо черга обірветься
+
+permissions:
+  contents: write     # зашифрований стан у гілці tryvoga-state
+  actions: write      # постановка наступного запуску в чергу
+
+concurrency:
+  group: tryvoga
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      BOT_TOKEN: ${{ secrets.TRYVOGA_BOT_TOKEN }}
+      ALERTS_TOKEN: ${{ secrets.TRYVOGA_ALERTS_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      GIT_STATE: "1"
+      RUN_SECONDS: "20700"
+      DB_PATH: /tmp/tryvoga.db
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -q "cryptography>=42"
+
+      - name: Run bot
+        run: |
+          if [ -z "$BOT_TOKEN" ]; then
+            echo "::warning title=Tryvoga::Додайте секрет TRYVOGA_BOT_TOKEN"
+            exit 0
+          fi
+          queue_next() {
+            waiting=$(gh api "repos/$REPO/actions/workflows/tryvoga.yml/runs?per_page=20" \
+              --jq '[.workflow_runs[] | select(.status=="queued" or .status=="waiting" or .status=="pending" or .status=="requested")] | length') || return 1
+            [ "$waiting" != "0" ] || gh api -X POST "repos/$REPO/actions/workflows/tryvoga.yml/dispatches" -f ref=main
+          }
+          # Ставимо наступника, лише якщо бот справді працює (не зупинився за перші 2 хв).
+          (sleep 120; while true; do queue_next || echo "черга: повторю пізніше"; sleep 1200; done) &
+          queue=$!
+          trap 'kill $queue 2>/dev/null || true' EXIT
+          python tryvoga/bot.py
