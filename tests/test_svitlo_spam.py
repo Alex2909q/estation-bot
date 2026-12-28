@@ -51,7 +51,11 @@ class T(unittest.TestCase):
                  mock.patch.object(run.asyncio, "sleep", side_effect=asyncio.CancelledError):
                 try: await self.app.official_loop()
                 except asyncio.CancelledError: pass
-        n = len(self.app.bot.sent); asyncio.run(one()); return self.app.bot.sent[n:]
+        n = len(self.app.bot.sent); asyncio.run(one()); asyncio.run(self.app.notify_schedules())
+        return self.app.bot.sent[n:]
+
+    def hour_passed(self):
+        self.app.st["users"]["1"]["sched_sent"] -= 3601
 
     def test_flip_flop_between_mirrors(self):
         old = feed(self.now - timedelta(hours=9), {"2.1": {15, 16, 17}, "2.2": {15, 16}})
@@ -60,10 +64,44 @@ class T(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(self.tick(None, old), [])         # свіже дзеркало мовчить
             self.assertEqual(self.tick(new, old), [])          # повернулося
+        self.hour_passed()
+        self.assertEqual(self.tick(None, old), [])
         newer = feed(self.now, {"2.1": {15, 16}, "2.2": {15, 16, 17}})
         got = self.tick(newer, old)
         self.assertEqual(len(got), 1)                          # справжня зміна приходить
         self.assertIn("2.2", got[0]); self.assertNotIn("Черга 2.1", got[0])
+
+    def test_once_an_hour_only_latest(self):
+        f = lambda m, off: feed(self.now - timedelta(minutes=m), {"2.2": off})
+        self.assertEqual(len(self.tick(f(50, {10}))), 1)
+        for m, off in ((40, {11}), (30, {12}), (20, {13, 14})):
+            self.assertEqual(self.tick(f(m, off)), [])         # протягом години мовчимо
+        self.assertIn("12:00–14:00", self.app.schedule_text("1"))   # а закріплене вже актуальне
+        self.hour_passed()
+        got = self.tick(f(20, {13, 14}))
+        self.assertEqual(len(got), 1)                          # одне, найсвіжіше
+        self.assertIn("🔴 12:00–14:00", got[0]); self.assertIn("Було: 09:00–10:00", got[0])
+        self.assertNotIn("11:00–12:00", got[0])
+        self.tick(f(10, {15})); self.tick(f(5, {13, 14}))      # змінився й повернувся
+        self.hour_passed()
+        self.assertEqual(self.tick(f(5, {13, 14})), [])
+
+    def test_no_source_line_and_grafik_counts(self):
+        self.tick(feed(self.now - timedelta(minutes=9), {"2.2": {10}}))
+        self.tick(feed(self.now, {"2.2": {11}}))
+        asyncio.run(self.app.send_current("1"))                # /grafik показав найсвіжіше
+        self.hour_passed()
+        self.assertEqual(self.tick(feed(self.now, {"2.2": {11}})), [])
+        for m in self.app.bot.sent + [self.app.schedule_text("1")]:
+            self.assertNotIn("Джерело", m); self.assertNotIn("ДТЕК", m)
+
+    def test_failed_send_is_retried(self):
+        ok, self.app.send_schedule = self.app.send_schedule, mock.AsyncMock(return_value={"ok": False})
+        d = feed(self.now, {"2.2": {10}}); self.tick(d)
+        self.app.send_schedule = ok
+        self.assertEqual(self.tick(d), [])
+        self.app.st["users"]["1"]["sched_sent"] -= 301
+        self.assertEqual(len(self.tick(d)), 1)
 
     def test_quiet_hours_no_stale_alert(self):
         d = feed(self.now - timedelta(hours=21), {"2.2": {3}})
@@ -80,7 +118,7 @@ class T(unittest.TestCase):
         with mock.patch.object(run, "now", lambda: noon):
             self.app.st["users"]["1"]["announced"] = {"2.2": {iso: [[60, 120], [900, 960]]}}
             self.app.st["best"] = {"2.2": {iso: {"iv": [[60, 180], [900, 960]], "pub": 1, "src": "x", "link": None}}}
-            asyncio.run(self.app.after_change({"2.2": {iso}}))
+            asyncio.run(self.app.notify_schedules())
             self.assertEqual(self.app.bot.sent, [])
 
     def test_picture_with_text_and_fallback(self):

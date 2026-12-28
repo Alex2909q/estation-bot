@@ -43,6 +43,7 @@ OFFICIAL_SOURCES = [
     "https://raw.githubusercontent.com/AlexSoft132/outage-data/main/data/kyiv-region.json",
     "https://raw.githubusercontent.com/Greco-cyber/svitlo-data/main/data/kyiv-region.json",
 ]
+SCHEDULE_EVERY = 3600       # сповіщення про графік — не частіше ніж раз на годину на людину
 FETCH_ALERT = 3 * 3600      # попередити власника, якщо жодне джерело не відповідає 3 год
 FROZEN_ALERT = 36 * 3600    # ...або якщо дані не оновлювалися 36 год (кілька годин без змін — це нормально)
 OFFICIAL_NAME = "Сайт ДТЕК Київські регіональні електромережі"
@@ -225,7 +226,14 @@ class App:
         return [(uid, u) for uid, u in list(self.st["users"].items()) if q in uqueues(u)]
 
     async def after_change(self, changes: dict[str, set[str]]):
-        """Одне повідомлення на оновлення (всі черги й дні разом) і лише якщо змінилося щось попереду."""
+        """Графік змінився: закріплене оновлюємо одразу й беззвучно, а сповіщення надішле notify_schedules."""
+        for uid, u in list(self.st["users"].items()):
+            if any(q in changes for q in uqueues(u)):
+                await self.refresh_pin(uid)
+
+    async def notify_schedules(self):
+        """Сповіщення про графік, не частіше ніж раз на годину. Порівнюємо поточний графік з останнім, який
+        людина отримала, тож після паузи приходить одне найсвіжіше повідомлення без проміжних варіантів."""
         n = now()
         today, mins = n.date().isoformat(), n.hour * 60 + n.minute
 
@@ -233,22 +241,16 @@ class App:
             return [[max(a, mins), b] for a, b in iv if b > mins] if iso == today else iv
 
         for uid, u in list(self.st["users"].items()):
-            mine = [q for q in uqueues(u) if q in changes]
-            if not mine:
+            if time.time() - (u.get("sched_sent") or 0) < SCHEDULE_EVERY:
                 continue
             blocks, items, fresh = [], [], True
-            for q in mine:
-                for iso in sorted(changes[q]):
-                    rec = self.st["best"].get(q, {}).get(iso)
-                    if iso < today or not rec:
+            for q in uqueues(u):
+                for iso, rec in sorted(self.st["best"].get(q, {}).items()):
+                    if iso < today:
                         continue
-                    ann = u.setdefault("announced", {}).setdefault(q, {})
-                    prev = ann.get(iso)
-                    if prev == rec["iv"]:
-                        continue                  # той самий графік — не пишемо
-                    ann[iso] = rec["iv"]
+                    prev = u.get("announced", {}).get(q, {}).get(iso)
                     if prev is not None and ahead(iso, prev) == ahead(iso, rec["iv"]):
-                        continue                  # змінилися лише години, що вже минули
+                        continue                  # те саме або змінилися лише години, що вже минули
                     fresh = fresh and prev is None
                     lines = [f"<b>Черга {q} · {day_label(iso)}</b>", parse.fmt_intervals(rec["iv"])]
                     if rec["iv"]:
@@ -257,26 +259,25 @@ class App:
                         lines.append(f"<i>Було: {', '.join(parse.hm(a) + '–' + parse.hm(b) for a, b in prev)}</i>")
                     elif prev == [] and rec["iv"]:
                         lines.append("<i>Було: без відключень</i>")
-                    lines.append(self.src_line(rec, uid))
                     blocks.append("\n".join(lines))
                     items.append((q, iso, rec["iv"]))
-            if blocks:
-                await self.send_schedule(uid, f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
-                                         + "\n\n".join(blocks), items)
-            await self.refresh_pin(uid)
+            if not blocks:
+                continue
+            u["sched_sent"] = time.time()
+            res = await self.send_schedule(uid, f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
+                                           + "\n\n".join(blocks), items)
+            if res.get("ok"):
+                self.mark_announced(u, items)
+            else:
+                u["sched_sent"] = time.time() - SCHEDULE_EVERY + 300      # не дійшло — спробуємо за 5 хв
+
+    @staticmethod
+    def mark_announced(u: dict, items: list[tuple[str, str, list]]):
+        for q, iso, iv in items:
+            u.setdefault("announced", {}).setdefault(q, {})[iso] = iv
 
     def is_owner_id(self, uid) -> bool:
         return bool(self.owner) and str(uid) == str(self.owner)
-
-    def src_line(self, rec: dict, uid=None) -> str:
-        t = datetime.fromtimestamp(rec["pub"], TZ)
-        when = f"{t:%H:%M}" if t.date() == now().date() else f"{t:%d.%m %H:%M}"
-        if rec.get("kind") == "chat" and not rec.get("public", True) and not self.is_owner_id(uid):
-            return f"Джерело: місцевий чат Київщини, {when}"
-        name = esc(rec["src"])
-        if rec.get("link"):
-            name = f'<a href="{esc(rec["link"])}">{name}</a>'
-        return f"Джерело: {name}, {when}"
 
     def now_line(self, q: str) -> str:
         n = now()
@@ -312,7 +313,6 @@ class App:
             out.append(parse.fmt_intervals(rec["iv"]))
             if rec["iv"]:
                 out.append(f"Без світла: {parse.total_off(rec['iv'])}")
-            out.append(f"<i>{self.src_line(rec, uid)}</i>")
         else:
             out.append("Графіка ще немає")
         return out
@@ -378,7 +378,11 @@ class App:
         days = [(today + timedelta(days=i)).isoformat() for i in (0, 1)]
         qs = uqueues(self.st["users"].get(str(uid)) or {}) or [QUEUE]
         items = [(q, iso, r["iv"]) for iso in days for q in qs if (r := self.st["best"].get(q, {}).get(iso))]
-        return await self.send_schedule(uid, self.schedule_text(uid), items)
+        res = await self.send_schedule(uid, self.schedule_text(uid), items)
+        u = self.st["users"].get(str(uid))
+        if u and res.get("ok"):
+            self.mark_announced(u, items)         # людина вже бачила цей графік — окремо не повторюємо
+        return res
 
     async def refresh_pin(self, uid=None, force_new: bool = False):
         if uid is None:
@@ -1001,7 +1005,7 @@ class App:
         await self.bot.send(chat_id, "🧪 <b>ТЕСТ.</b> Нижче приклади повідомлень, які я надсилатиму. "
                                      "Дані в них вигадані, справжній графік — у закріпленому повідомленні.", silent=True)
         await self.bot.send(chat_id, "🧪 ТЕСТ\n⚡ <b>Змінено графік · черга 2.2</b>\n<b>Завтра</b>\n🔴 10:00–14:00\n"
-                                     "🔴 18:00–20:00\nБез світла: 6 год\n<i>Було: 10:00–14:00</i>\nДжерело: Чат вашого селища, 21:47")
+                                     "🔴 18:00–20:00\nБез світла: 6 год\n<i>Було: 10:00–14:00</i>")
         await self.bot.send(chat_id, "🧪 ТЕСТ\n🔴 <b>Світло зникло</b> ≈ о 18:02. Світло було 4 год 2 хв.\n"
                                      "За графіком відключення 18:00–20:00.")
         await self.bot.send(chat_id, "🧪 ТЕСТ\n🟢 <b>Світло з'явилося</b> о 19:56. Не було 1 год 54 хв.")
@@ -1048,6 +1052,10 @@ class App:
             if len(self.seen) > 20000:
                 self.seen.clear()
             await self.refresh_pin()
+            try:
+                await self.notify_schedules()
+            except Exception:
+                log.exception("Сповіщення про графік")
             await asyncio.to_thread(self.store.save, self.st)
 
     async def ensure_successor(self):
