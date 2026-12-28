@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
-      BOT_TOKEN: ${{ secrets.TRYVOGA_BOT_TOKEN }}
+      BOT_TOKEN: ${{ secrets.ALARM || secrets.TRYVOGA_BOT_TOKEN }}
       ALERTS_TOKEN: ${{ secrets.TRYVOGA_ALERTS_TOKEN }}
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -44,7 +44,7 @@ jobs:
       - name: Run bot
         run: |
           if [ -z "$BOT_TOKEN" ]; then
-            echo "::warning title=Tryvoga::Додайте секрет TRYVOGA_BOT_TOKEN"
+            echo "::warning title=Tryvoga::Додайте секрет ALARM з токеном бота"
             exit 0
           fi
           queue_next() {

@@ -5,7 +5,7 @@ Telegram-бот: рівень тривоги (жовтий або червони
 ## Секрети (Settings → Secrets and variables → Actions)
 | Секрет | Що це |
 |---|---|
-| `TRYVOGA_BOT_TOKEN` | токен бота від @BotFather (обов'язково) |
+| `ALARM` | токен бота від @BotFather (обов'язково) |
 | `TRYVOGA_ALERTS_TOKEN` | токен alerts.in.ua (бажано, https://alerts.in.ua/api-request) |
 
 Після додавання секрету: Actions → Tryvoga → Run workflow.
