@@ -281,6 +281,10 @@ class Bot:
             {"command": "status", "description": "Що зараз"},
             {"command": "raion", "description": "Обрати район"},
             {"command": "stop", "description": "Вимкнути сповіщення"}])
+        # Умови NEPTUN вимагають сказати, що джерело неофіційне. Робимо це один раз, в описі бота.
+        self.tg.call("setMyDescription", description=(
+            "Тривоги в Київській області: рівень, скільки видно шахедів і куди вони летять.\n\n"
+            "Бот неофіційний, дані можуть запізнюватися. Орієнтуйтеся на сирени та офіційні сповіщення."))
         watcher = threading.Thread(target=self.watch, daemon=True)
         watcher.start()
         print("Бот працює", flush=True)
