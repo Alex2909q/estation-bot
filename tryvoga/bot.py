@@ -1,20 +1,24 @@
-"""Telegram-бот тривог Київської області. Лише стандартна бібліотека Python 3.11+."""
+"""Telegram-бот: зміна статусу тривоги у Фастівському районі. Лише це."""
 import json
 import os
-import sqlite3
-import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 
-import render
-import sources
-from sources import RAIONS, SEVERITY, SourceError
+from source import CLEAR, RED, UNKNOWN, YELLOW, Source
 
-POLL_SECONDS = 10        # NEPTUN: не частіше 5 с; alerts.in.ua: до 8-10 запитів/хв
-LIVE_EDIT_SECONDS = 30   # як часто оновлюємо "живе" повідомлення
-CLEAR_CONFIRMATIONS = 2  # відбій лише після двох однакових відповідей поспіль
+CHECK_SECONDS = 15
+OUTAGE_SECONDS = 600
+
+TEXT = {
+    YELLOW: "🟡 <b>Фастівський район: жовтий рівень тривоги</b>",
+    RED: "🔴 <b>Фастівський район: червоний рівень тривоги</b>",
+    UNKNOWN: "🔴 <b>Фастівський район: тривога, рівень не вказано</b>",
+    CLEAR: "🟢 <b>Фастівський район: відбій тривоги</b>",
+}
+NOW_CLEAR = "🟢 <b>Фастівський район: тривоги немає</b>"
+NO_DATA = "⚠️ Немає свіжих даних про тривогу у Фастівському районі. Це не відбій."
 
 
 class TelegramError(Exception):
@@ -43,11 +47,9 @@ class Telegram:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise TelegramError(0, type(e).__name__) from None
 
-    def send(self, chat, text, silent=False, keyboard=None):
+    def send(self, chat, text):
         params = {"chat_id": chat, "text": text, "parse_mode": "HTML",
-                  "disable_notification": silent, "link_preview_options": {"is_disabled": True}}
-        if keyboard:
-            params["reply_markup"] = keyboard
+                  "reply_markup": {"remove_keyboard": True}}  # кнопки старої версії
         for attempt in range(3):
             try:
                 return self.call("sendMessage", **params)["message_id"]
@@ -56,243 +58,129 @@ class Telegram:
                     raise
                 time.sleep(min(e.retry_after or 1 + attempt, 30))
 
-    def edit(self, chat, message, text):
-        self.call("editMessageText", chat_id=chat, message_id=message, text=text,
-                  parse_mode="HTML", link_preview_options={"is_disabled": True})
-
-
-class Store:
-    """raion = '' означає всю область; sent = останній рівень, про який повідомили."""
-
-    def __init__(self, path):
-        self.lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False)
-        self.db.execute("CREATE TABLE IF NOT EXISTS subs(chat INTEGER PRIMARY KEY, "
-                        "raion TEXT NOT NULL DEFAULT '', sent TEXT NOT NULL DEFAULT '{}', live INTEGER)")
-        self.db.commit()
-
-    def run(self, sql, *args):
-        with self.lock, self.db:
-            return self.db.execute(sql, args).fetchall()
-
-    def all(self):
-        return self.run("SELECT chat, raion, sent, live FROM subs")
-
-    def restore(self, rows):
-        for row in rows:
-            self.run("INSERT OR REPLACE INTO subs(chat, raion, sent, live) VALUES(?,?,?,?)", *row)
-
-    def get(self, chat):
-        rows = self.run("SELECT raion FROM subs WHERE chat=?", chat)
-        return rows[0][0] if rows else None
-
-    def subscribe(self, chat, raion, levels):
-        self.run("INSERT INTO subs(chat, raion, sent) VALUES(?,?,?) ON CONFLICT(chat) DO UPDATE "
-                 "SET raion=excluded.raion, sent=excluded.sent, live=NULL",
-                 chat, raion, json.dumps(levels))
-
-    def remove(self, chat):
-        self.run("DELETE FROM subs WHERE chat=?", chat)
-
-    def update(self, chat, raion, levels, live):
-        # Умова на raion: користувач міг змінити район, поки ми надсилали.
-        self.run("UPDATE subs SET sent=?, live=? WHERE chat=? AND raion=?",
-                 json.dumps(levels), live, chat, raion)
-
-
-def relevant(levels, raion):
-    return {r: v for r, v in levels.items() if not raion or r == raion}
-
-
-def change_head(old, new):
-    """Заголовок сповіщення або None, якщо нічого не змінилося."""
-    if old == new:
-        return None
-    if not new:
-        return "✅ <b>Відбій тривоги</b>"
-    if not old:
-        return "🚨 <b>Повітряна тривога</b>"
-    sev = lambda d, r: SEVERITY.get(d.get(r), 0)
-    if any(sev(new, r) > sev(old, r) for r in new):
-        return "⬆️ <b>Рівень загрози зріс</b>"
-    return "⬇️ <b>Рівень загрози знизився, тривога триває</b>"
-
 
 class Bot:
-    def __init__(self, tg, store, alerts_token="", state=None, run_seconds=0):
-        self.tg, self.store, self.alerts_token = tg, store, alerts_token
-        self.state = state
+    def __init__(self, tg, rows=(), state=None, token="", run_seconds=0):
+        self.tg, self.state, self.source = tg, state, Source(token)
         self.deadline = time.monotonic() + run_seconds if run_seconds else float("inf")
-        self.snap = sources.Snapshot()
-        # Після перезапуску починаємо з рівнів, про які вже повідомили:
-        # тоді й відбій одразу після старту потребує двох підтверджень.
-        for _, _, sent, _ in store.all():
-            for rid, level in json.loads(sent).items():
-                sources.raise_level(self.snap.levels, rid, level)
-        self.clear_votes = {}
+        self.lock = threading.Lock()
+        # chat -> останній статус, про який повідомили
+        self.subs = {}
+        for row in rows:
+            old = row[1] if len(row) == 2 else json.loads(row[2]).get("fastiv", CLEAR)  # 4 поля: стара версія
+            self.subs[row[0]] = old
+        self.level, self.level_at = None, time.time()
+        self.clear_pending = False
         self.outage_sent = False
-        self.started = time.time()
-        self.last_live = 0.0
 
-    # --- дані ---
+    def fresh(self, now):
+        return self.level is not None and now - self.level_at <= OUTAGE_SECONDS
 
-    def accept_levels(self, new, source, now):
-        """Підвищення діє одразу, відбій району потребує підтвердження."""
-        merged = dict(new)
-        for rid, old in self.snap.levels.items():
-            if rid in new:
-                self.clear_votes.pop(rid, None)
-                continue
-            self.clear_votes[rid] = self.clear_votes.get(rid, 0) + 1
-            if self.clear_votes[rid] < CLEAR_CONFIRMATIONS:
-                merged[rid] = old
-            else:
-                del self.clear_votes[rid]
-        self.snap.levels, self.snap.levels_at, self.snap.levels_source = merged, now, source
+    def accept(self, level, now):
+        """Тривога діє одразу, відбій лише після другої однакової відповіді."""
+        alarmed = self.level not in (None, CLEAR) or any(v != CLEAR for v in self.subs.values())
+        if level == CLEAR and alarmed and not self.clear_pending and self.level != CLEAR:
+            self.clear_pending = True
+            return
+        self.clear_pending = False
+        self.level, self.level_at = level, now
 
-    def refresh(self):
+    def check(self, now=None):
         try:
-            levels, source = sources.fetch_levels(self.alerts_token)
-            self.accept_levels(levels, source, time.time())
-        except Exception as e:  # будь-який збій = "немає даних", а не "відбій"
-            print("рівні недоступні:", e, flush=True)
-        try:
-            self.snap.targets = sources.fetch_targets()
-            self.snap.targets_at = time.time()
-        except Exception as e:
-            print("цілі недоступні:", e, flush=True)
+            level = self.source.current()
+        except Exception as e:  # збій = "немає даних", а не "відбій"
+            print("джерело недоступне:", e, flush=True)
+        else:
+            with self.lock:
+                self.accept(level, now or time.time())
+        self.notify(now or time.time())
 
-    # --- сповіщення ---
-
-    def notify(self, now=None):
-        now = now or time.time()
-        fresh = now - self.snap.levels_at <= render.STALE_AFTER
-        if not fresh:
-            if not self.outage_sent and now - max(self.snap.levels_at, self.started) > render.STALE_AFTER:
+    def notify(self, now):
+        with self.lock:
+            subs, level = dict(self.subs), self.level
+        if now - self.level_at > OUTAGE_SECONDS:
+            if not self.outage_sent:
                 self.outage_sent = True
-                for chat, *_ in self.store.all():
-                    self.deliver(chat, "⚠️ <b>Бот втратив зв'язок із джерелом тривог.</b> Це не відбій. "
-                                       "Користуйтеся застосунком «Повітряна тривога», поки дані не відновляться.")
+                for chat in subs:
+                    self.deliver(chat, NO_DATA)
+            return
+        if level is None:
             return
         restored, self.outage_sent = self.outage_sent, False
-        edit_live = now - self.last_live >= LIVE_EDIT_SECONDS
-        if edit_live:
-            self.last_live = now
-        for chat, raion, sent, live in self.store.all():
-            old, new = json.loads(sent), relevant(self.snap.levels, raion)
-            head = change_head(old, new)
-            if head is None and restored:
-                head = "ℹ️ <b>Зв'язок із джерелом відновлено</b>"
-            if head:
-                message = self.deliver(chat, render.status(self.snap, raion or None, now, head))
-                if message:  # не доставлено: спробуємо в наступному циклі
-                    self.store.update(chat, raion, new, message if new else None)
-            elif new and live and edit_live:
-                self.refresh_live(chat, raion, new, live, now)
+        for chat, sent in subs.items():
+            if sent == level and not restored:
+                continue
+            text = NOW_CLEAR if sent == level == CLEAR else TEXT[level]
+            if self.deliver(chat, text):  # не доставлено: повторимо наступного разу
+                with self.lock:
+                    if chat in self.subs:
+                        self.subs[chat] = level
 
     def deliver(self, chat, text):
         try:
-            return self.tg.send(chat, text)
+            self.tg.send(chat, text)
+            return True
         except TelegramError as e:
             if e.code == 403:  # користувач заблокував бота
-                self.store.remove(chat)
+                with self.lock:
+                    self.subs.pop(chat, None)
+                print("підписника прибрано: бот заблокований", flush=True)
             else:
                 print("не надіслано:", e, flush=True)
-            return None
-
-    def refresh_live(self, chat, raion, levels, live, now):
-        try:
-            self.tg.edit(chat, live, render.status(self.snap, raion or None, now, "🔄 <b>Оновлюється наживо</b>"))
-        except TelegramError as e:
-            if e.code == 403:
-                self.store.remove(chat)
-            elif e.code == 400 and "not modified" not in e.text:
-                self.store.update(chat, raion, levels, None)
-
-    # --- команди ---
-
-    @staticmethod
-    def menu():
-        return {"keyboard": [["📡 Що зараз"], ["📍 Обрати район", "🔕 Вимкнути сповіщення"]],
-                "resize_keyboard": True, "is_persistent": True}
-
-    @staticmethod
-    def raion_menu():
-        buttons = [{"text": v[0], "callback_data": "r:" + k} for k, v in RAIONS.items()]
-        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-        return {"inline_keyboard": [[{"text": "Уся область", "callback_data": "r:"}]] + rows}
-
-    def subscribe(self, chat, raion):
-        self.store.subscribe(chat, raion, relevant(self.snap.levels, raion))
+            return False
 
     def handle(self, update):
-        if "callback_query" in update:
-            q = update["callback_query"]
-            raion = q.get("data", "")[2:]
-            if q.get("message") and (raion == "" or raion in RAIONS):
-                chat = q["message"]["chat"]["id"]
-                self.subscribe(chat, raion)
-                where = f"{RAIONS[raion][0]} район" if raion else "уся Київська область"
-                self.tg.send(chat, f"Готово. Сповіщення увімкнено: <b>{where}</b>.", keyboard=self.menu())
-                self.tg.send(chat, render.status(self.snap, raion or None))
-            self.tg.call("answerCallbackQuery", callback_query_id=q["id"])
-            return
         msg = update.get("message") or {}
-        text, chat = msg.get("text", ""), msg.get("chat", {}).get("id")
-        if not text or chat is None:
+        text, chat = msg.get("text", ""), msg.get("chat", {})
+        if not text or chat.get("type") != "private":
             return
-        if text.startswith("/start"):
-            if self.store.get(chat) is None:
-                self.subscribe(chat, "")
-            self.tg.send(chat, "Вітаю! Я повідомляю про тривоги в Київській області: рівень (жовтий чи "
-                               "червоний), скільки видно шахедів і куди вони летять.\n\nСповіщення вже увімкнено. "
-                               "Можна залишити всю область або обрати свій район.", keyboard=self.menu())
-            self.tg.send(chat, "За чим стежити?", keyboard=self.raion_menu())
-        elif text.startswith("/raion") or "Обрати район" in text:
-            self.tg.send(chat, "За чим стежити?", keyboard=self.raion_menu())
-        elif text.startswith("/stop") or "Вимкнути сповіщення" in text:
-            self.store.remove(chat)
-            self.tg.send(chat, "Сповіщення вимкнено. Щоб увімкнути знову, оберіть район або надішліть /start.")
-        elif text.startswith("/status") or "Що зараз" in text:
-            self.tg.send(chat, render.status(self.snap, self.store.get(chat) or None))
-        elif msg["chat"].get("type") == "private":
-            self.tg.send(chat, "Скористайтеся кнопками нижче або командою /status.", keyboard=self.menu())
+        if text.startswith("/stop"):
+            with self.lock:
+                self.subs.pop(chat["id"], None)
+            self.tg.send(chat["id"], "Сповіщення вимкнено. Увімкнути знову: /start")
+            return
+        with self.lock:
+            fresh, level = self.fresh(time.time()), self.level
+            if text.startswith("/start"):
+                # Без свіжих даних записуємо "тривоги немає": тоді про тривогу точно повідомимо.
+                self.subs[chat["id"]] = level if fresh else CLEAR
+        self.tg.send(chat["id"], NO_DATA if not fresh else NOW_CLEAR if level == CLEAR else TEXT[level])
 
     def save_state(self):
         if self.state:
             try:
-                self.state.save(self.store.all())
+                with self.lock:
+                    rows = sorted(self.subs.items())
+                self.state.save(rows)
             except Exception as e:
                 print("стан не збережено:", type(e).__name__, flush=True)
 
     def watch(self):
         while time.monotonic() < self.deadline:
-            begin = time.time()
+            time.sleep(min(CHECK_SECONDS, max(0, self.deadline - time.monotonic())))
             try:
-                self.refresh()
-                self.notify()
+                self.check()
             except Exception as e:
                 print("помилка циклу:", repr(e), flush=True)
             self.save_state()
-            time.sleep(max(1, POLL_SECONDS - (time.time() - begin)))
 
     def serve(self):
         self.tg.call("setMyCommands", commands=[
-            {"command": "status", "description": "Що зараз"},
-            {"command": "raion", "description": "Обрати район"},
+            {"command": "start", "description": "Увімкнути сповіщення"},
             {"command": "stop", "description": "Вимкнути сповіщення"}])
-        # Умови NEPTUN вимагають сказати, що джерело неофіційне. Робимо це один раз, в описі бота.
         self.tg.call("setMyDescription", description=(
-            "Тривоги в Київській області: рівень, скільки видно шахедів і куди вони летять.\n\n"
+            "Повідомляю, коли змінюється статус тривоги у Фастівському районі.\n\n"
+            "Дані: Карта повітряних тривог — NEPTUN, https://neptun.in.ua/\n"
             "Бот неофіційний, дані можуть запізнюватися. Орієнтуйтеся на сирени та офіційні сповіщення."))
+        self.check()  # до перших команд, щоб одразу мати що відповісти
         watcher = threading.Thread(target=self.watch, daemon=True)
         watcher.start()
-        print("Бот працює", flush=True)
+        print("Бот працює, підписників:", len(self.subs), flush=True)
         offset = 0
         while (left := self.deadline - time.monotonic()) > 0:
             try:
-                updates = self.tg.call("getUpdates", http_timeout=65, timeout=int(min(50, left)), offset=offset,
-                                       allowed_updates=["message", "callback_query"])
+                updates = self.tg.call("getUpdates", http_timeout=65, timeout=int(min(50, left)),
+                                       offset=offset, allowed_updates=["message"])
             except TelegramError as e:
                 print("Telegram недоступний:", e, flush=True)
                 time.sleep(max(e.retry_after, 5))
@@ -310,30 +198,17 @@ class Bot:
         print("Час запуску вичерпано, працює наступний", flush=True)
 
 
-def load_env(path=".env"):
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                key, sep, value = line.strip().partition("=")
-                if sep and not key.startswith("#"):
-                    os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
-
-
 def main():
-    if sys.version_info < (3, 11):
-        raise SystemExit("Потрібен Python 3.11 або новіший")
-    load_env()
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
-        raise SystemExit("Додайте BOT_TOKEN (див. README.md)")
-    store = Store(os.environ.get("DB_PATH", "bot.db"))
-    state = None
+        raise SystemExit("Немає BOT_TOKEN")
+    state, rows = None, []
     if os.environ.get("GIT_STATE"):
         from gitstate import GitState
         state = GitState(token)
-        store.restore(state.load())
-    Bot(Telegram(token), store, os.environ.get("ALERTS_TOKEN", "").strip(),
-        state, int(os.environ.get("RUN_SECONDS") or 0)).serve()
+        rows = state.load()
+    Bot(Telegram(token), rows, state, os.environ.get("ALERTS_TOKEN", "").strip(),
+        int(os.environ.get("RUN_SECONDS") or 0)).serve()
 
 
 if __name__ == "__main__":
