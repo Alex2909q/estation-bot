@@ -76,6 +76,12 @@ def day_label(iso: str) -> str:
     return f"{rel}, {base}" if rel else base.capitalize()
 
 
+def fresher(a: list, b: list) -> bool:
+    """Чи дані a = [час на сайті ДТЕК або 0, час зняття] новіші за b. Час на сайті буває відсутній (напр. при
+    екстрених відключеннях) — тоді порівнюємо час зняття, інакше свіжий графік здавався б «старішим»."""
+    return a > b if a[0] and b[0] else a[1] > b[1]
+
+
 def uqueues(u: dict) -> list[str]:
     """Черги користувача (можна кілька)."""
     qs = u.get("queues")
@@ -191,7 +197,7 @@ class App:
         self.me_id = None
         self.seen: set[str] = set()
         self.plug = None
-        self.fetch_ok_at = self.started
+        self.fetch_ok_at = self.accept_at = self.started
         self.plug_ev = None
         self.plug_errors = 0
         self.plug_err_notified = False
@@ -264,8 +270,10 @@ class App:
             if not blocks:
                 continue
             u["sched_sent"] = time.time()
-            res = await self.send_schedule(uid, f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
-                                           + "\n\n".join(blocks), items)
+            head = f"⚡ <b>{'Новий графік' if fresh else 'Графік змінено'}</b>\n\n"
+            if self.st.get("emergency"):
+                head += "🚨 <b>Діють екстрені відключення, світло може бути не за графіком</b>\n\n"
+            res = await self.send_schedule(uid, head + "\n\n".join(blocks), items)
             if res.get("ok"):
                 self.mark_announced(u, items)
             else:
@@ -432,7 +440,7 @@ class App:
                 if max(key) > time.time() + 900:
                     raise ValueError("час із майбутнього")
                 answered = True
-                if best_key is None or key > best_key:
+                if best_key is None or fresher(key, best_key):
                     best, best_key = data, key
             except Exception as e:
                 log.info("Офіційні дані (%s): %s", url.split("/")[3], e)
@@ -440,8 +448,13 @@ class App:
             self.fetch_ok_at = time.time()
         if best is None:
             return None
-        if best_key < (self.st.get("official_key") or [0.0, 0.0]):
+        have = self.st.get("official_key")
+        today = now().date().isoformat()
+        dates, _ = parse.parse_official(best, TZ, QUEUE)
+        missing = any(d >= today and d not in self.st["official"].get(QUEUE, {}) for d in dates)
+        if have and fresher(have, best_key) and not missing:
             return None                                            # старіша версія, ніж уже маємо
+        self.accept_at = time.time()
         self.st["official_key"] = best_key
         return best
 
@@ -475,7 +488,7 @@ class App:
     async def check_official_fresh(self):
         """Якщо жодне джерело не оновлювалося довго — один раз попередити власника."""
         seen = max(self.st.get("official_key") or [0.0])
-        stale = time.time() - self.fetch_ok_at > FETCH_ALERT or bool(seen and time.time() - seen > FROZEN_ALERT)
+        stale = time.time() - self.accept_at > FETCH_ALERT or bool(seen and time.time() - seen > FROZEN_ALERT)
         if stale and not self.st.get("stale_alerted") and self.owner:
             self.st["stale_alerted"] = True
             await self.bot.send(self.owner, "⚠️ Графік із сайту ДТЕК давно не оновлюється: "
@@ -777,6 +790,7 @@ class App:
             if today:
                 plan = next(((a, b) for a, b in today["iv"] if a - 15 <= mins < b), None)
             note = (f"\nЗа графіком відключення {parse.hm(plan[0])}–{parse.hm(plan[1])}." if plan
+                    else "\nДіють екстрені відключення, графік не діє." if self.st.get("emergency")
                     else "\nЗа графіком зараз світло мало бути — схоже на аварійне відключення.")
             on_for = f" Світло було {ago(ts - old_since)}." if old_since else ""
             text = f"🔴 <b>Світло зникло</b> ≈ о {n:%H:%M}.{on_for}{note}"

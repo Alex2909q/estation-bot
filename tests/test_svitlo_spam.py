@@ -23,6 +23,13 @@ class FakeBot:
         return {"ok": True, "result": {"message_id": 1}}
 
 
+def no_upd(d, text=None):
+    """Дані без часу оновлення на сайті ДТЕК — так було 30.12.2026 при екстрених відключеннях."""
+    d["fact"]["update"] = None
+    d["attention"] = {"text": text} if text else None
+    return d
+
+
 def feed(upd, off):
     """off: {черга: набір годин без світла} на завтра."""
     day = (run.now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -103,11 +110,31 @@ class T(unittest.TestCase):
         self.app.st["users"]["1"]["sched_sent"] -= 301
         self.assertEqual(len(self.tick(d)), 1)
 
+    def test_missing_site_time_is_not_old(self):
+        h = lambda n: self.now - timedelta(hours=n)
+        self.tick(feed(h(24), {"2.2": {10}}))
+        self.hour_passed()
+        old = feed(h(30), {"2.2": {3}})
+        got = self.tick(no_upd(feed(h(1), {"2.2": {11}}), "Екстрені відключення. Плановий графік не діє."), old)
+        self.assertEqual(len(got), 2)                          # екстрені + новий графік
+        self.assertIn("графіки зараз не діють", got[0])
+        self.assertIn("10:00–11:00", got[1]); self.assertIn("🚨", got[1])
+        self.hour_passed()
+        self.assertEqual(self.tick(None, old), [])             # стара копія графік не повертає
+        got = self.tick(feed(self.now, {"2.2": {12}}), old)    # час на сайті знову є
+        self.assertEqual(len(got), 2)                          # екстрені скасовано + графік
+        self.assertIn("11:00–12:00", got[1])
+
+    def test_rejected_too_long_alerts_owner(self):
+        self.tick(feed(self.now, {"2.2": {10}}))
+        self.app.accept_at = time.time() - 4 * 3600
+        self.assertIn("не оновлюється", self.tick(feed(self.now - timedelta(hours=9), {"2.2": {9}}))[0])
+
     def test_quiet_hours_no_stale_alert(self):
         d = feed(self.now - timedelta(hours=21), {"2.2": {3}})
         self.tick(d)
         self.assertEqual(self.tick(d), [])
-        self.app.fetch_ok_at = time.time() - 4 * 3600
+        self.app.accept_at = time.time() - 4 * 3600
         self.assertEqual(len(self.tick(None)), 1)              # джерела справді мовчать
         self.assertEqual(self.tick(None), [])                  # і лише раз
 
